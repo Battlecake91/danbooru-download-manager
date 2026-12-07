@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -21,6 +21,8 @@ from app.danbooru.api import DanbooruApi
 from app.danbooru.thumbnail_cache import ThumbnailCache
 from app.services.final_save_service import AlreadySavedError, FinalSaveService
 from app.web.repository import (
+    InvalidDateFilter,
+    extract_date_filters,
     RecommendationResultCache,
     list_posts,
     media_post_data,
@@ -30,6 +32,7 @@ from app.web.repository import (
     slideshow_post,
 )
 from app.web.runtime import ImportController, FetchController, FetchScheduler, build_web_config, fetch_overrides_from_payload, open_database
+from app.web.update_control import update_router
 
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -213,6 +216,12 @@ def create_app() -> FastAPI:
         scheduler.stop()
 
     app = FastAPI(title="Danbooru Download Manager Web", version=__version__, lifespan=lifespan)
+    app.include_router(update_router(Path(config["work_dir"]), os.environ.get("DANBOORU_WEB_UPDATE_TOKEN", "").strip()))
+
+    @app.exception_handler(InvalidDateFilter)
+    async def invalid_date_filter(_request: Request, exc: InvalidDateFilter) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
     app.state.config = config
     app.state.fetch_controller = fetch_controller
     app.state.import_controller = import_controller
@@ -683,6 +692,7 @@ def create_app() -> FastAPI:
         status = payload.status.strip() or "worklist"
         rating = payload.rating.strip() or "all"
         search = payload.search.strip()
+        extract_date_filters(search)
         sort = payload.sort.strip() or "id_desc"
         db.set_app_setting("web.preview_batch_size", json.dumps(batch_size))
         db.set_app_setting("web.preview_thumbnail_size", json.dumps(thumbnail_size))

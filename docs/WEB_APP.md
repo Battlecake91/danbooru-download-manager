@@ -93,6 +93,39 @@ DANBOORU_DESKTOP_API_TOKEN=replace-with-a-long-random-secret
 
 Then recreate the container with `docker compose up -d --build`. Select **Remote Docker** on the desktop application's first start, enter `http://SERVER-IP:8765`, and use the same token. The database stays in Docker; database operations and media are transferred through HTTP. Use HTTPS through a reverse proxy for untrusted networks because plain HTTP does not encrypt the token or content.
 
+## Optional web update service on Linux
+
+The **Config → Manager-Update** form queues an update on the NAS. A systemd
+timer checks for requests every ten seconds. The host service verifies the clean
+`master` checkout, pulls from `origin` with fast-forward only, builds the
+image, recreates the Manager and waits for HTTP to come back. A failed pull or
+build leaves the running container in place. The status shows the failed step or
+the deployed commit. Local edits to tracked files need to be handled before using
+the updater. Keep server settings in `.env`.
+
+Install once on the NAS from the checkout containing these files. The example
+units use `steven`, the repository under `/home/steven/Gitzeug`, and the default
+SSD state directory. Adjust the installed service's `User` and `ExecStart` to
+match your installation. The service account needs GitHub access for the
+configured remote and access to Docker. The queue inside the state directory must
+be writable by the service account and the container UID/GID.
+
+```bash
+sudo install -d -o 1000 -g 1000 -m 770 /srv/danbooru-manager-state/web-update
+sudo install -D -m 755 scripts/web-update.sh /usr/local/libexec/danbooru-manager-web-update
+sudo install -m 644 deploy/systemd/danbooru-manager-update.service /etc/systemd/system/
+sudo install -m 644 deploy/systemd/danbooru-manager-update.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now danbooru-manager-update.timer
+```
+
+Generate a separate token with `openssl rand -hex 32`. Put it in the server's
+`.env` as `DANBOORU_WEB_UPDATE_TOKEN` and apply the new configuration once with
+`sudo docker compose up -d --build`. Use the token in the Config form and access
+the form through HTTPS or a trusted local connection. The feature is disabled
+when the token is unset. View host-side details with
+`sudo journalctl -u danbooru-manager-update.service -n 100 --no-pager`.
+
 ## Shared database
 
 The desktop and web applications use the same SQLite schema. SQLite WAL mode and the existing write coordinator keep access orderly inside each process. For the first deployment, avoid running Fetch or maintenance writes in both applications at the same time. Read-only Preview and Viewer access can coexist with a Fetch.
@@ -103,6 +136,19 @@ Viewer media prefers local originals and archived files, then Danbooru's large/o
 With **Fit** enabled, Viewer media is contained within both the available width and height. Disabling **Fit** shows the native image size in a scrollable area.
 
 ## Current web scope
+
+Preview and Slideshow accept date filters in the search field alongside tags. Use
+`saved:10d..2d` for posts saved two to ten days ago, `changed:0d` for a status
+change today, or `published:2026-11-01..2026-11-30` for a Danbooru publication date
+range. Dates are inclusive UTC calendar days. With comma-separated alternatives
+in Slideshow, date filters apply to every tag group. Slideshow includes saved
+posts only. The last status change is recorded from this version onwards, with
+existing timestamps for saved, rejected, known and selected posts as fallbacks.
+
+Right-click a Preview card to save, assign a category, reject, mark High
+Potential or set a personal score from 1 to 10. Actions apply to the clicked
+card. Preview and Slideshow info show Artist, Character, Copyright, General and
+Meta in desktop order.
 
 - Manual Fetch with progress and cooperative cancellation.
 - Shared Fetch presets with load, save, delete and execution support for tag queries and Danbooru saved searches.

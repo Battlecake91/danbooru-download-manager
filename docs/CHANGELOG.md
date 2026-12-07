@@ -6,6 +6,10 @@ This changelog groups development into user-facing milestones instead of preserv
 
 ### Added
 
+- Added an optional token-protected Manager update action in the web Config tab, backed by a Linux host service that pulls, rebuilds and restarts the Compose service.
+
+- Web Preview and Slideshow support saved, status-change and publication date filters and desktop-style tag groups. Preview cards offer save, category, status and personal score actions via right-click.
+
 - Added a server-side web Importer that scans a read-only mounted collection, reviews Post-ID/MD5 candidates and copies selected files into the current year/category Manager archive without modifying the source.
 - Added a web slideshow tab with compound tag filtering, exclusions, comma-separated alternatives, configurable timing, sequential/random playback, history navigation and fullscreen mode.
 - Added mouse navigation and original-post/local-file location details to the web slideshow. `Delete` now removes an existing final file, clears its stored path, rejects the post and advances automatically.

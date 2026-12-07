@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply requested Danbooru Manager web updates
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=steven
+SupplementaryGroups=docker
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStart=/bin/bash /usr/local/libexec/danbooru-manager-web-update /home/steven/Gitzeug/danbooru-download-manager /srv/danbooru-manager-state/web-update
+TimeoutStartSec=30min

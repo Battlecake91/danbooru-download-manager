@@ -3,9 +3,12 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 from app.core.database import Database
 from app.core.recommendation_engine import RecommendationEngine
 from app.web.repository import (
+    InvalidDateFilter,
     RecommendationResultCache,
     SORT_SQL,
     build_post_filter,
@@ -394,6 +397,28 @@ def test_negative_tag_filter_is_parameterized() -> None:
     sql, params = build_post_filter("worklist", "blue_hair -comic")
     assert "NOT EXISTS" in sql
     assert params == ["new", "potential", "%blue_hair%", "blue_hair", "comic"]
+
+
+def test_date_filters_and_grouped_tags(tmp_path: Path) -> None:
+    db = make_db(tmp_path / "date-filters.db")
+    try:
+        db.execute("UPDATE posts SET created_at = '2026-11-10T00:30:00+02:00' WHERE id = 2")
+        db.execute("UPDATE posts SET saved_at = '2026-11-10' WHERE id = 2")
+        db.execute("INSERT INTO post_tags VALUES (2, 'demo_artist', 'artist')")
+        db.set_post_status(3, "saved")
+        result = list_posts(
+            db, status="saved", search="changed:0d blue_hair", sort="id_desc", offset=0, limit=10,
+        )
+        assert [item["id"] for item in result["items"]] == [3]
+        assert result["items"][0]["tag_groups"] == {"general": ["blue_hair"]}
+        assert slideshow_matching_post_ids(db, "blue_hair, red_hair saved:2026-11-10") == [2]
+        item = slideshow_post(db, search="published:2026-11-08..2026-11-09", mode="sequential")["item"]
+        assert item["id"] == 2
+        assert item["tag_groups"]["artist"] == ["demo_artist"]
+        with pytest.raises(InvalidDateFilter):
+            build_post_filter("all", "published:2026-02-30")
+    finally:
+        db.close()
 
 
 def test_slideshow_tag_filter_supports_and_exclude_and_or_groups(tmp_path: Path) -> None:

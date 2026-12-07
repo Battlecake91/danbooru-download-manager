@@ -139,6 +139,13 @@ On phones, the Viewer uses a touch-focused layout with horizontal swipe navigati
 
 ### Docker web application
 
+The optional **Config → Manager-Update** action can rebuild and restart the
+Docker application after a one-time [NAS service setup](docs/WEB_APP.md#optional-web-update-service-on-linux).
+
+Preview and Slideshow support date terms such as `saved:10d..2d`,
+`changed:0d` and `published:2026-11-01..2026-11-30`. Right-click a Preview
+card for save, category, status and personal score actions.
+
 ```bash
 docker compose up --build
 ```

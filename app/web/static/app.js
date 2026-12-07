@@ -165,7 +165,7 @@ async function loadTagSuggestions(token, requestId) {
 function scheduleTagSuggestions() {
   clearTimeout(state.tagSuggestionTimer);
   const token = currentSearchTokenBounds().token.trim();
-  if (token.length < 2) {
+  if (token.length < 2 || /^(saved|changed|published):/i.test(token)) {
     state.tagSuggestionRequest += 1;
     closeTagSuggestions();
     return;
@@ -305,7 +305,7 @@ function renderSlideshowEntry(entry) {
   $("#slideshow-info").disabled = false;
   $("#slideshow-count").textContent = `${Number(total).toLocaleString()} Treffer · Post #${item.id}`;
   const localPath = item.local_file_path || "Keine lokale Datei";
-  $("#slideshow-meta").innerHTML = `<strong>#${item.id}</strong><span>${esc(item.status || "")}</span><span>Rating ${esc(item.rating || "-")}</span><span>Score ${item.score ?? 0}</span><span>${item.image_width || 0} x ${item.image_height || 0}</span><span class="slideshow-file-path" title="${esc(localPath)}">Datei: ${esc(localPath)}</span><div class="slideshow-tags"><strong>Tags</strong> ${esc(item.tags || "Keine Tags")}</div>`;
+  $("#slideshow-meta").innerHTML = `<strong>#${item.id}</strong><span>${esc(item.status || "")}</span><span>Rating ${esc(item.rating || "-")}</span><span>Score ${item.score ?? 0}</span><span>${item.image_width || 0} x ${item.image_height || 0}</span><span class="slideshow-file-path" title="${esc(localPath)}">Datei: ${esc(localPath)}</span><div class="slideshow-tags">${renderGroupedTags(item)}</div>`;
   $("#slideshow-meta").classList.toggle("hidden", !state.slideshowInfoVisible);
   $("#slideshow-info").textContent = state.slideshowInfoVisible ? "Infos ausblenden" : "Infos";
 }
@@ -378,6 +378,7 @@ async function slideshowNext(resetTimer = true, currentOverride = null) {
       if (!entry.item) pauseSlideshow();
     } catch (error) {
       pauseSlideshow();
+      if (!state.slideshowHistory.length) $("#slideshow-empty").textContent = error.message;
       toast(error.message);
     } finally {
       state.slideshowLoading = false;
@@ -464,6 +465,8 @@ async function bootstrap() {
 }
 
 async function resetPreview() {
+  state.previewGeneration = (state.previewGeneration || 0) + 1;
+  state.loading = false;
   resetViewerHistory();
   state.offset = 0;
   state.total = 0;
@@ -473,6 +476,16 @@ async function resetPreview() {
   $("#post-grid").replaceChildren();
   $("#preview-score-summary").textContent = "Preselection: calculating...";
   await loadMorePosts();
+}
+
+function renderGroupedTags(post) {
+  const groups = post.tag_groups || {};
+  const labels = {artist: "Artist", character: "Character", copyright: "Copyright", general: "General", meta: "Meta"};
+  const rows = Object.entries(labels).filter(([type]) => groups[type]?.length).map(([type, label]) => {
+    const tags = groups[type].map(tag => tag.replaceAll("_", " ")).join(", ");
+    return `<div class="tag-group tag-group-${type}"><strong>${label}:</strong> ${esc(tags)}</div>`;
+  });
+  return rows.join("") || esc(post.tags || "No tags");
 }
 
 function card(post) {
@@ -491,7 +504,7 @@ function card(post) {
       <div class="post-stats"><span>Score ${post.score ?? 0}</span><span>Fav ${post.fav_count ?? 0}</span><span>${post.stars == null ? "Unrated" : `${post.stars}/10`}</span></div>
       <div class="post-preselection ${preselection < 0 ? "negative" : ""}" title="${esc(recommendationDetails || "No contributing tag scores")}"><strong>Preselection ${signedScore(preselection)}</strong><span>${post.llm_score == null ? "LLM -" : `LLM ${signedScore(post.llm_score)}`}</span></div>
       <div class="post-category" title="${esc(post.category_source === "automatic" ? "Automatically selected from category rules" : "Stored category assignment")}">${esc(post.category || "_unmatched")}${post.category_source === "automatic" ? " (suggested)" : ""} | ${post.image_width || 0} x ${post.image_height || 0}</div>
-      <div class="post-tags">${esc(post.tags || "No tags")}</div>
+      <div class="post-tags">${renderGroupedTags(post)}</div>
     </div></a>`;
   return node;
 }
@@ -627,9 +640,11 @@ async function savePreviewSelection() {
 async function loadMorePosts() {
   if (!state.ready || state.loading || !state.hasMore || state.tab !== "preview") return;
   state.loading = true;
+  const generation = state.previewGeneration;
   $("#preview-sentinel").textContent = "Loading...";
   try {
     const data = await api(`/api/posts?${queryString({offset: state.offset, limit: state.batch})}`);
+    if (generation !== state.previewGeneration) return;
     const fragment = document.createDocumentFragment();
     data.items.forEach(post => fragment.append(card(post)));
     $("#post-grid").append(fragment);
@@ -642,8 +657,15 @@ async function loadMorePosts() {
       $("#preview-score-summary").textContent = `Preselection: Best ${signedScore(summary.best)} | Worst ${signedScore(summary.worst)} | Average ${signedScore(summary.average)}`;
     }
     $("#preview-sentinel").textContent = state.hasMore ? "Scroll to load more" : "End of results";
-  } catch (error) { toast(error.message); }
-  finally { state.loading = false; }
+  } catch (error) {
+    if (generation === state.previewGeneration) {
+      $("#preview-sentinel").textContent = error.message;
+      state.hasMore = false;
+      toast(error.message);
+    }
+  } finally {
+    if (generation === state.previewGeneration) state.loading = false;
+  }
 }
 
 function viewerUrl(id) { return `/viewer/${id}?${queryString()}`; }
@@ -1372,11 +1394,69 @@ async function loadCategories() {
 }
 
 async function loadConfig() {
+  refreshWebUpdate();
   try {
     const data = await api("/api/settings");
     $("#config-form").innerHTML = `<label>Danbooru URL <input name="base_url" value="${esc(data.base_url)}"></label><label>Username <input name="username" value="${esc(data.username || "")}"></label><label>API key <input name="api_key" type="password" placeholder="${data.api_key_configured ? "Configured" : "Not configured"}"></label><label>Request timeout <input name="request_timeout_seconds" type="number" value="${data.request_timeout_seconds}"></label><label>Minimum request interval <input name="request_min_interval_seconds" type="number" step="0.05" value="${data.request_min_interval_seconds}"></label><button class="primary" type="submit">Save configuration</button><small>Database: ${esc(data.database_file)}</small>`;
   } catch (error) { toast(error.message); }
 }
+
+let webUpdateTimer;
+let awaitingWebUpdate = false;
+let webUpdateSubmitting = false;
+
+async function refreshWebUpdate() {
+  clearTimeout(webUpdateTimer);
+  const message = $("#web-update-status");
+  const button = $("#web-update-submit");
+  try {
+    const {status} = await api("/api/web-update", {cache: "no-store"});
+    const [phase, detail] = status.split(":");
+    const labels = {
+      disabled: "Web-Updates sind deaktiviert.",
+      unavailable: "Der Update-Dienst auf dem NAS ist noch nicht bereit.",
+      idle: "Der Update-Dienst ist bereit.",
+      queued: "Update angefordert. Warte auf den NAS-Dienst …",
+      checkout: "Prüfe das Repository …",
+      pull: "Hole den neuesten Stand von GitHub …",
+      build: "Baue das Docker-Image …",
+      restart: "Starte den Manager neu …",
+      health: "Prüfe, ob der Manager wieder erreichbar ist …"
+    };
+    const ready = ["idle", "done", "failed"].includes(phase);
+    awaitingWebUpdate = !ready && !["disabled", "unavailable"].includes(phase);
+    message.textContent = phase === "done" ? `Manager läuft mit Commit ${detail}. Lade die Seite neu.`
+      : phase === "failed" ? `Update fehlgeschlagen (${detail}). Details stehen im Dienstprotokoll des NAS.`
+      : labels[phase];
+    button.classList.toggle("hidden", !ready);
+    $("#web-update-token-label").classList.toggle("hidden", !ready);
+    if (awaitingWebUpdate) webUpdateTimer = setTimeout(refreshWebUpdate, 3000);
+  } catch (error) {
+    message.textContent = awaitingWebUpdate ? "Warte, bis der Manager wieder erreichbar ist …" : error.message;
+    button.classList.add("hidden");
+    if (awaitingWebUpdate) webUpdateTimer = setTimeout(refreshWebUpdate, 3000);
+  }
+}
+
+$("#web-update-form").onsubmit = async event => {
+  event.preventDefault();
+  if (webUpdateSubmitting) return;
+  const input = $("#web-update-token");
+  const button = $("#web-update-submit");
+  webUpdateSubmitting = true;
+  button.disabled = true;
+  try {
+    await api("/api/web-update", {method: "POST", headers: {Authorization: `Bearer ${input.value}`}});
+    input.value = "";
+    awaitingWebUpdate = true;
+    await refreshWebUpdate();
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    webUpdateSubmitting = false;
+    button.disabled = false;
+  }
+};
 
 async function loadMaintenance() {
   try {
@@ -1422,7 +1502,61 @@ document.addEventListener("dblclick", event => {
   openViewer(Number(viewer.dataset.viewer));
 });
 
+function openPreviewContextMenu(event, cardNode) {
+  event.preventDefault();
+  const menu = $("#preview-context-menu");
+  const postId = Number(cardNode.dataset.postId);
+  const button = (action, label, value = "") =>
+    `<button type="button" data-action="${action}" data-value="${value}">${esc(label)}</button>`;
+  menu.innerHTML = `<div class="context-title">#${postId}</div>
+    ${button("save", "Save")}
+    <details><summary>Change category</summary><div data-category-options>Loading…</div></details>
+    ${button("status", "Reject", "rejected")}
+    ${button("status", "High Potential", "potential")}
+    <details><summary>Score</summary><div class="preview-context-scores">
+      ${Array.from({length: 10}, (_, index) => button("stars", String(index + 1), index + 1)).join("")}
+    </div></details>`;
+  menu.classList.remove("hidden");
+  menu.style.left = `${Math.max(6, Math.min(event.clientX, innerWidth - menu.offsetWidth - 6))}px`;
+  menu.style.top = `${Math.max(6, Math.min(event.clientY, innerHeight - 260))}px`;
+  menu.style.maxHeight = `${innerHeight - menu.offsetTop - 6}px`;
+  const options = menu.querySelector("[data-category-options]");
+  options.closest("details").ontoggle = async event => {
+    if (!event.target.open || options.querySelector("button")) return;
+    try {
+      const {items} = await api("/api/categories");
+      options.innerHTML = items.map(category => button("category_id", category.name, Number(category.id))).join("") || "No categories";
+    } catch (error) { options.textContent = error.message; }
+  };
+  menu.onclick = async event => {
+    const target = event.target.closest("button[data-action]");
+    if (!target || state.previewActionRunning) return;
+    menu.classList.add("hidden");
+    const {action, value} = target.dataset;
+    state.previewActionRunning = true;
+    try {
+      const endpoint = `/api/posts/${postId}`;
+      if (action === "save") {
+        await api(`${endpoint}/save`, {method: "POST", body: "{}"});
+      } else {
+        await api(endpoint, {method: "PATCH", body: JSON.stringify({[action]: action === "status" ? value : Number(value)})});
+      }
+      if (state.tab === "preview") await resetPreview();
+    } catch (error) { toast(error.message); }
+    finally { state.previewActionRunning = false; }
+  };
+}
+
+document.addEventListener("pointerdown", event => {
+  if (!event.target.closest("#preview-context-menu")) $("#preview-context-menu").classList.add("hidden");
+});
+
 document.addEventListener("contextmenu", event => {
+  const cardNode = event.target.closest("#post-grid .post-card");
+  if (cardNode) {
+    openPreviewContextMenu(event, cardNode);
+    return;
+  }
   const row = event.target.closest("[data-tag-row]");
   if (row) openTagContextMenu(event, row);
   else $("#tag-context-menu").classList.add("hidden");
@@ -1551,6 +1685,11 @@ function isTypingTarget(target) {
 }
 
 document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !$("#preview-context-menu").classList.contains("hidden")) {
+    $("#preview-context-menu").classList.add("hidden");
+    event.preventDefault();
+    return;
+  }
   if (event.key === "Escape" && !$("#tag-context-menu").classList.contains("hidden")) {
     $("#tag-context-menu").classList.add("hidden");
     return;

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for Danbooru Manager web update requests
+
+[Timer]
+OnBootSec=10s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

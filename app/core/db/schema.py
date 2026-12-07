@@ -218,6 +218,14 @@ class DatabaseSchemaMixin:
 
         self.executescript(schema)
         self.migrate_schema()
+        self.execute("""
+            CREATE TRIGGER IF NOT EXISTS posts_track_status_change
+            AFTER UPDATE OF status ON posts
+            WHEN OLD.status IS NOT NEW.status
+            BEGIN
+                UPDATE posts SET status_changed_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
+            END
+        """)
         self.create_safe_indexes()
 
         stats_row = self.execute(
@@ -250,6 +258,7 @@ class DatabaseSchemaMixin:
         self.add_column_if_missing("posts", "selected_at", "TEXT")
         self.add_column_if_missing("posts", "rejected_at", "TEXT")
         self.add_column_if_missing("posts", "already_known_at", "TEXT")
+        self.add_column_if_missing("posts", "status_changed_at", "TEXT")
         self.add_column_if_missing("posts", "llm_decision", "TEXT DEFAULT NULL")
         self.add_column_if_missing("posts", "llm_category", "TEXT DEFAULT NULL")
         self.add_column_if_missing("posts", "llm_reason", "TEXT DEFAULT NULL")

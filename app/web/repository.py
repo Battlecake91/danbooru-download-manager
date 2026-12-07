@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import secrets
+import re
 import threading
 import time
 from typing import Any
@@ -103,6 +105,10 @@ class RecommendationResultCache:
 
         with self._lock:
             for key, (created_at, results) in list(self._entries.items()):
+                search = str(key[2]) if len(key) > 2 else ""
+                if any(token.startswith(("saved:", "changed:")) for token in search.lower().replace(",", " ").split()):
+                    self._entries.pop(key, None)
+                    continue
                 status_filter = str(key[1] if len(key) >= 2 else "all").strip().lower()
                 remove_ids: set[int] = set()
                 invalidate = False
@@ -196,9 +202,58 @@ def rating_filter_values(rating: str) -> set[str] | None:
     return values.intersection({"g", "s", "q", "e"})
 
 
+class InvalidDateFilter(ValueError):
+    pass
+
+
+DATE_FIELDS = {
+    "saved": "p.saved_at",
+    "published": "p.created_at",
+    "changed": """COALESCE(p.status_changed_at, CASE p.status
+        WHEN 'saved' THEN p.saved_at
+        WHEN 'rejected' THEN p.rejected_at
+        WHEN 'auto_rejected' THEN p.rejected_at
+        WHEN 'already_known' THEN p.already_known_at
+        WHEN 'selected_save' THEN p.selected_at END)""",
+}
+
+
+def extract_date_filters(search: str) -> tuple[str, list[str], list[Any]]:
+    today = datetime.now(timezone.utc).date()
+    bounds = []
+    params = []
+    tag_parts = []
+    for group in search.split(","):
+        tags = []
+        for token in group.split():
+            name, _, value = token.partition(":")
+            field = DATE_FIELDS.get(name.lower())
+            if field is None or ":" not in token:
+                tags.append(token)
+                continue
+            try:
+                endpoints = value.split("..")
+                if not 1 <= len(endpoints) <= 2:
+                    raise ValueError
+                dates = []
+                for endpoint in endpoints:
+                    if re.fullmatch(r"[0-9]{1,7}d", endpoint.lower()):
+                        dates.append(today - timedelta(days=int(endpoint[:-1])))
+                    elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", endpoint):
+                        dates.append(date.fromisoformat(endpoint))
+                    else:
+                        raise ValueError
+                start, end = sorted((dates[0], dates[-1]))
+            except (ValueError, OverflowError) as exc:
+                raise InvalidDateFilter(f"Invalid date filter {token}. Use {name}:10d..2d or {name}:2026-11-01..2026-11-30.") from exc
+            bounds.append(f"date({field}) BETWEEN ? AND ?")
+            params.extend((start.isoformat(), end.isoformat()))
+        tag_parts.append(" ".join(tags))
+    return ",".join(tag_parts), bounds, params
+
+
 def build_post_filter(status: str, search: str, rating: str = "all") -> tuple[str, list[Any]]:
-    parts: list[str] = []
-    params: list[Any] = []
+    search, parts, params = extract_date_filters(search)
     statuses = status_filter_values(status)
     if statuses is not None:
         if not statuses:
@@ -219,7 +274,7 @@ def build_post_filter(status: str, search: str, rating: str = "all") -> tuple[st
             parts.append(f"p.rating IN ({placeholders})")
             params.extend(ordered_ratings)
 
-    for raw_term in search.split():
+    for raw_term in search.replace(",", " ").split():
         negative = raw_term.startswith("-") and len(raw_term) > 1
         term = raw_term[1:] if negative else raw_term
         if not term:
@@ -240,6 +295,7 @@ def build_post_filter(status: str, search: str, rating: str = "all") -> tuple[st
 
 def build_slideshow_filter(search: str) -> tuple[str, list[Any]]:
     """Build an OR-of-ANDs tag filter used by the web slideshow."""
+    search, date_sql, date_params = extract_date_filters(search)
     groups: list[tuple[list[str], list[str]]] = []
     for raw_group in str(search or "").split(","):
         included: list[str] = []
@@ -251,12 +307,14 @@ def build_slideshow_filter(search: str) -> tuple[str, list[Any]]:
             if term.startswith("-") and len(term) > 1:
                 excluded.append(term[1:])
             else:
-                included.append(term[1:] if term.startswith("+") else term)
+                term = term.removeprefix("+")
+                if term:
+                    included.append(term)
         if included or excluded:
             groups.append((included, excluded))
 
     if not groups:
-        return "", []
+        return ("WHERE " + " AND ".join(date_sql), date_params) if date_sql else ("", [])
 
     group_sql: list[str] = []
     params: list[Any] = []
@@ -273,7 +331,7 @@ def build_slideshow_filter(search: str) -> tuple[str, list[Any]]:
             )
             params.append(tag)
         group_sql.append("(" + " AND ".join(terms) + ")")
-    return "WHERE (" + " OR ".join(group_sql) + ")", params
+    return "WHERE " + " AND ".join(["(" + " OR ".join(group_sql) + ")", *date_sql]), [*params, *date_params]
 
 
 def slideshow_matching_post_ids(db: Database, search: str) -> list[int]:
@@ -341,7 +399,10 @@ def slideshow_post(
         """,
         (post_id,),
     ).fetchone()
+    if detail is None:
+        return {"item": None, "total": total}
     item = row_dict(detail)
+    add_grouped_tags(db, [item])
     item["image_url"] = f"/api/media/{post_id}/viewer"
     item["thumbnail_url"] = f"/api/media/{post_id}/thumbnail"
     return {"item": item, "total": total}
@@ -466,6 +527,19 @@ def select_post_rows(
     return [row_dict(row) for row in rows]
 
 
+def add_grouped_tags(db: Database, posts: list[dict[str, Any]]) -> None:
+    if not posts:
+        return
+    by_id = {int(post["id"]): post.setdefault("tag_groups", {}) for post in posts}
+    placeholders = ", ".join("?" for _ in by_id)
+    for row in db.execute(
+        f"""SELECT post_id, tag_type, tag FROM post_tags
+            WHERE post_id IN ({placeholders}) ORDER BY post_id, tag COLLATE NOCASE""",
+        list(by_id),
+    ):
+        by_id[int(row["post_id"])].setdefault(str(row["tag_type"]), []).append(str(row["tag"]))
+
+
 def list_posts(
     db: Database,
     *,
@@ -520,6 +594,7 @@ def list_posts(
             page_recommendations = {}
     apply_recommendations(posts, page_recommendations)
     apply_category_suggestions(db, posts)
+    add_grouped_tags(db, posts)
     for post in posts:
         post["thumbnail_url"] = f"/api/media/{post['id']}/thumbnail"
     total = int(count_row["total"] if count_row else 0)
