@@ -488,7 +488,7 @@ function renderGroupedTags(post) {
   return rows.join("") || esc(post.tags || "No tags");
 }
 
-function card(post) {
+function card(post, includeImage = true) {
   const params = queryString();
   const node = document.createElement("article");
   node.className = `post-card${state.selectedPostIds.has(Number(post.id)) ? " selected" : ""}`;
@@ -498,7 +498,7 @@ function card(post) {
   const preselection = Number(post.recommendation_score || 0);
   const recommendationDetails = [post.recommendation_positive, post.recommendation_negative].filter(Boolean).join(" | ");
   node.innerHTML = `<a href="/viewer/${post.id}?${params}" data-viewer="${post.id}">
-    <img class="post-image" src="${post.thumbnail_url}" loading="lazy" decoding="async" alt="Post ${post.id}">
+    ${includeImage ? `<img class="post-image" src="${post.thumbnail_url}" loading="lazy" decoding="async" alt="Post ${post.id}">` : ""}
     <div class="post-meta">
       <div class="post-title"><span>#${post.id}</span><span class="status">${esc(post.status)}</span></div>
       <div class="post-stats"><span>Score ${post.score ?? 0}</span><span>Fav ${post.fav_count ?? 0}</span><span>${post.stars == null ? "Unrated" : `${post.stars}/10`}</span></div>
@@ -652,10 +652,7 @@ async function loadMorePosts() {
     state.total = data.total;
     state.hasMore = data.has_more;
     $("#preview-count").textContent = `${state.offset} / ${state.total}`;
-    if (data.preselection_summary) {
-      const summary = data.preselection_summary;
-      $("#preview-score-summary").textContent = `Preselection: Best ${signedScore(summary.best)} | Worst ${signedScore(summary.worst)} | Average ${signedScore(summary.average)}`;
-    }
+    if (data.preselection_summary) renderPreviewScoreSummary(data.preselection_summary);
     $("#preview-sentinel").textContent = state.hasMore ? "Scroll to load more" : "End of results";
   } catch (error) {
     if (generation === state.previewGeneration) {
@@ -663,6 +660,68 @@ async function loadMorePosts() {
       state.hasMore = false;
       toast(error.message);
     }
+  } finally {
+    if (generation === state.previewGeneration) state.loading = false;
+  }
+}
+
+function renderPreviewScoreSummary(summary) {
+  $("#preview-score-summary").textContent = summary
+    ? `Preselection: Best ${signedScore(summary.best)} | Worst ${signedScore(summary.worst)} | Average ${signedScore(summary.average)}`
+    : "Preselection: –";
+}
+
+async function refreshPreviewCards() {
+  const grid = $("#post-grid");
+  const existing = new Map([...grid.children].map(node => [Number(node.dataset.postId), node]));
+  const targetCount = Math.max(existing.size, state.batch);
+  const filters = queryString();
+  const generation = (state.previewGeneration || 0) + 1;
+  state.previewGeneration = generation;
+  state.loading = true;
+  let firstPage;
+  let page;
+  const posts = [];
+  try {
+    do {
+      const params = new URLSearchParams(filters);
+      params.set("offset", posts.length);
+      params.set("limit", Math.min(200, targetCount - posts.length));
+      page = await api(`/api/posts?${params}`);
+      if (generation !== state.previewGeneration || state.tab !== "preview") return;
+      firstPage ??= page;
+      posts.push(...page.items);
+    } while (page.has_more && page.items.length && posts.length < targetCount);
+
+    const ids = new Set(posts.map(post => Number(post.id)));
+    for (const [id, node] of existing) {
+      if (ids.has(id)) continue;
+      node.remove();
+      state.selectedPostIds.delete(id);
+      if (state.selectionAnchorId === id) state.selectionAnchorId = null;
+    }
+
+    let position = grid.firstElementChild;
+    for (const post of posts) {
+      const previous = existing.get(Number(post.id));
+      const next = card(post, !previous);
+      const current = previous || next;
+      if (previous) {
+        current.dataset.status = next.dataset.status;
+        const meta = current.querySelector(".post-meta");
+        const updatedMeta = next.querySelector(".post-meta");
+        if (!meta.isEqualNode(updatedMeta)) meta.replaceWith(updatedMeta);
+      }
+      if (current !== position) grid.insertBefore(current, position);
+      position = current.nextElementSibling;
+    }
+    state.offset = posts.length;
+    state.total = page.total;
+    state.hasMore = page.has_more;
+    $("#preview-count").textContent = `${state.offset} / ${state.total}`;
+    $("#preview-sentinel").textContent = state.hasMore ? "Scroll to load more" : "End of results";
+    renderPreviewScoreSummary(firstPage.preselection_summary);
+    updatePreviewSelectionToolbar();
   } finally {
     if (generation === state.previewGeneration) state.loading = false;
   }
@@ -1508,26 +1567,87 @@ function openPreviewContextMenu(event, cardNode) {
   const postId = Number(cardNode.dataset.postId);
   const button = (action, label, value = "") =>
     `<button type="button" data-action="${action}" data-value="${value}">${esc(label)}</button>`;
+  const submenu = (name, label, content) => `<div class="preview-submenu">
+    <button type="button" class="preview-submenu-trigger" aria-expanded="false" aria-controls="preview-submenu-${name}">${label}<span aria-hidden="true">▸</span></button>
+    <div id="preview-submenu-${name}" class="context-menu preview-submenu-panel hidden">${content}</div>
+  </div>`;
   menu.innerHTML = `<div class="context-title">#${postId}</div>
     ${button("save", "Save")}
-    <details><summary>Change category</summary><div data-category-options>Loading…</div></details>
+    ${submenu("category", "Change category", "Loading…")}
     ${button("status", "Reject", "rejected")}
     ${button("status", "High Potential", "potential")}
-    <details><summary>Score</summary><div class="preview-context-scores">
-      ${Array.from({length: 10}, (_, index) => button("stars", String(index + 1), index + 1)).join("")}
-    </div></details>`;
+    ${submenu("score", "Score", Array.from({length: 10}, (_, index) =>
+      button("stars", String(index + 1), index + 1)).join(""))}`;
   menu.classList.remove("hidden");
   menu.style.left = `${Math.max(6, Math.min(event.clientX, innerWidth - menu.offsetWidth - 6))}px`;
-  menu.style.top = `${Math.max(6, Math.min(event.clientY, innerHeight - 260))}px`;
-  menu.style.maxHeight = `${innerHeight - menu.offsetTop - 6}px`;
-  const options = menu.querySelector("[data-category-options]");
-  options.closest("details").ontoggle = async event => {
-    if (!event.target.open || options.querySelector("button")) return;
+  menu.style.top = `${Math.max(6, Math.min(event.clientY, innerHeight - menu.offsetHeight - 6))}px`;
+
+  const branches = [...menu.querySelectorAll(".preview-submenu")];
+  const options = menu.querySelector("#preview-submenu-category");
+  let categoriesRequested = false;
+  const loadCategoriesForMenu = async () => {
+    if (categoriesRequested) return;
+    categoriesRequested = true;
     try {
       const {items} = await api("/api/categories");
       options.innerHTML = items.map(category => button("category_id", category.name, Number(category.id))).join("") || "No categories";
     } catch (error) { options.textContent = error.message; }
+    if (!options.classList.contains("hidden")) positionPanel(options.parentElement);
   };
+  function positionPanel(branch) {
+    const panel = branch.lastElementChild;
+    const trigger = branch.firstElementChild.getBoundingClientRect();
+    const parent = menu.getBoundingClientRect();
+    const width = panel.offsetWidth;
+    const right = innerWidth - parent.right;
+    const left = parent.left;
+    const x = right >= width + 5 || right >= left ? parent.right - 2 : parent.left - width + 2;
+    panel.style.left = `${Math.max(6, Math.min(x, innerWidth - width - 6))}px`;
+    panel.style.top = `${Math.max(6, Math.min(trigger.top, innerHeight - panel.offsetHeight - 6))}px`;
+  }
+  const showBranch = active => {
+    for (const branch of branches) {
+      branch.firstElementChild.setAttribute("aria-expanded", String(branch === active));
+      branch.lastElementChild.classList.toggle("hidden", branch !== active);
+    }
+    if (!active) return;
+    positionPanel(active);
+    if (active.lastElementChild === options) loadCategoriesForMenu();
+  };
+  for (const branch of branches) {
+    const trigger = branch.firstElementChild;
+    const panel = branch.lastElementChild;
+    branch.addEventListener("pointerenter", event => {
+      if (event.pointerType === "mouse" || event.pointerType === "pen") showBranch(branch);
+    });
+    trigger.onclick = () => showBranch(branch);
+    trigger.onkeydown = event => {
+      if (event.key !== "ArrowRight") return;
+      event.preventDefault();
+      showBranch(branch);
+      panel.querySelector("button")?.focus();
+    };
+    panel.onkeydown = event => {
+      if (event.key !== "ArrowLeft") return;
+      event.preventDefault();
+      showBranch(null);
+      trigger.focus();
+    };
+  }
+  for (const child of menu.querySelectorAll(".preview-submenu-trigger")) {
+    child.addEventListener("focus", () => {
+      for (const branch of branches) {
+        if (branch.firstElementChild !== child && !branch.lastElementChild.classList.contains("hidden")) {
+          showBranch(null);
+          break;
+        }
+      }
+    });
+  }
+  for (const action of menu.querySelectorAll(":scope > button")) {
+    action.addEventListener("pointerenter", () => showBranch(null));
+    action.addEventListener("focus", () => showBranch(null));
+  }
   menu.onclick = async event => {
     const target = event.target.closest("button[data-action]");
     if (!target || state.previewActionRunning) return;
@@ -1541,7 +1661,7 @@ function openPreviewContextMenu(event, cardNode) {
       } else {
         await api(endpoint, {method: "PATCH", body: JSON.stringify({[action]: action === "status" ? value : Number(value)})});
       }
-      if (state.tab === "preview") await resetPreview();
+      if (state.tab === "preview") await refreshPreviewCards();
     } catch (error) { toast(error.message); }
     finally { state.previewActionRunning = false; }
   };
