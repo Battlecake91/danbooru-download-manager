@@ -86,6 +86,8 @@ jobs:
         with:
           name: release-${{ runner.os }}-${{ matrix.bundle }}
           path: release/*.zip
+          if-no-files-found: error
+          retention-days: 1
 
   publish:
     name: Publish GitHub release
@@ -121,3 +123,4 @@ jobs:
           name: Danbooru Download Manager ${{ steps.release.outputs.version }}
           draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
           files: release/*.zip
+          fail_on_unmatched_files: true
