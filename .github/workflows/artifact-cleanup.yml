@@ -1,0 +1,92 @@
+name: Artifact cleanup
+
+on:
+  workflow_run:
+    workflows:
+      - "Build Artifacts"
+      - "Release"
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.id == github.event.repository.id
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Remove superseded or published artifacts
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const policies = {
+              ".github/workflows/build-artifacts.yml": {
+                "mode": "older",
+                "groups": [
+                  [
+                    "manual-Windows-portable",
+                    "manual-Linux-portable"
+                  ],
+                  [
+                    "manual-Windows-onefile",
+                    "manual-Linux-onefile"
+                  ]
+                ]
+              },
+              ".github/workflows/release.yml": {
+                "mode": "published",
+                "groups": [
+                  [
+                    "release-Windows-portable",
+                    "release-Windows-onefile",
+                    "release-Linux-portable",
+                    "release-Linux-onefile"
+                  ]
+                ]
+              }
+            };
+            async function cleanup(github,context,core,policies) {
+              const event = context.payload.workflow_run;
+              const repo = context.repo;
+              const repositoryId = context.payload.repository.id;
+              const policy = policies[event.path?.split("@")[0]];
+              if (!policy || event.conclusion !== "success" || event.head_repository?.id !== repositoryId) {
+                core.info("Ignoring unrelated or unsuccessful run."); return;
+              }
+              const {data: run} = await github.rest.actions.getWorkflowRun({...repo,run_id:event.id});
+              if (run.status !== "completed" || run.conclusion !== "success" || run.run_attempt !== event.run_attempt || run.head_repository?.id !== repositoryId || !run.head_branch) {
+                core.info("Run state changed; nothing deleted."); return;
+              }
+              const current = (await github.paginate(github.rest.actions.listWorkflowRunArtifacts,{...repo,run_id:run.id,per_page:100})).filter(a=>!a.expired);
+              const names = new Set(current.map(a=>a.name));
+              const group = policy.groups.find(g=>g.every(n=>names.has(n)));
+              if (!group || policy.groups.filter(g=>g.every(n=>names.has(n))).length !== 1) {
+                core.warning("Expected artifact set incomplete or ambiguous; nothing deleted."); return;
+              }
+              const remove = async a => {
+                try {
+                  await github.rest.actions.deleteArtifact({...repo,artifact_id:a.id});
+                  core.info(`Deleted ${a.name} (${a.id})`);
+                } catch(e) { if(e.status!==404) throw e; }
+              };
+              if(policy.mode==="published") {
+                for(const a of current) if(group.includes(a.name)) await remove(a);
+                return;
+              }
+              const checked = new Map();
+              for(const name of group) {
+                const candidates = await github.paginate(github.rest.actions.listArtifactsForRepo,{...repo,name,per_page:100});
+                for(const a of candidates) {
+                  const w=a.workflow_run;
+                  if(a.expired || a.name!==name || !w || w.id===run.id || w.head_repository_id!==repositoryId || w.head_branch!==run.head_branch || a.created_at>=run.created_at) continue;
+                  if(!checked.has(w.id)) {
+                    const {data: old}=await github.rest.actions.getWorkflowRun({...repo,run_id:w.id});
+                    checked.set(w.id,old);
+                  }
+                  const old=checked.get(w.id);
+                  if(old.status==="completed" && old.workflow_id===run.workflow_id && old.head_repository?.id===repositoryId && old.head_branch===run.head_branch && old.run_number<run.run_number && old.created_at<run.created_at) await remove(a);
+                }
+              }
+            }
+            await cleanup(github, context, core, policies);
