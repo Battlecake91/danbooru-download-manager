@@ -65,7 +65,7 @@ jobs:
       - name: Upload release ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ runner.os }}
+          name: manual-${{ runner.os }}-${{ inputs.onefile && 'onefile' || 'portable' }}
           path: release/*.zip
           if-no-files-found: error
           retention-days: 3
