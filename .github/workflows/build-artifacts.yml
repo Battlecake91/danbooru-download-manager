@@ -67,3 +67,5 @@ jobs:
         with:
           name: release-${{ runner.os }}
           path: release/*.zip
+          if-no-files-found: error
+          retention-days: 3
